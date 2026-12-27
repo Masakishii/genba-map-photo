@@ -34,12 +34,19 @@ jobs:
           INPUT_FILE: ${{ inputs.file }}
         run: |
           python3 - <<'PY'
-          import glob, json, os, subprocess, sys, urllib.request, uuid
+          import glob, json, os, subprocess, sys, urllib.error, urllib.request, uuid
 
-          webhook = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
+          webhook = os.environ.get("DISCORD_WEBHOOK_URL", "").strip().strip('"').strip("'")
           if not webhook:
               print("::error::Secret DISCORD_WEBHOOK_URL が未設定です。Settings > Secrets and variables > Actions で登録してください。")
               sys.exit(1)
+          import re
+          if not re.match(r"^https://(discord\.com|discordapp\.com|canary\.discord\.com|ptb\.discord\.com)/api/webhooks/\d+/[\w.\-]+$", webhook):
+              # URL自体は絶対にログへ出さない（トークンを含むため）。形式だけ知らせる。
+              print("::error::DISCORD_WEBHOOK_URL の形式が違います。Discordの「ウェブフックのURLをコピー」で取得した https://discord.com/api/webhooks/<数字>/<トークン> の形そのままを、引用符なしでSecretに登録してください。")
+              sys.exit(1)
+          # Discord(Cloudflare)は Python-urllib のデフォルトUser-Agentを403で弾くことがあるため、必ず明示する
+          UA = {"User-Agent": "genba-map-photo-docs/1.0 (+https://github.com/Masakishii/genba-map-photo)", "Accept": "application/json"}
 
           def target_files():
               if os.environ.get("EVENT_NAME") == "workflow_dispatch":
@@ -59,11 +66,21 @@ jobs:
                   files = [l.strip() for l in out.splitlines() if l.strip()]
               return [f for f in files if f.endswith(".md") and os.path.isfile(f)]
 
+          def _open(req):
+              try:
+                  with urllib.request.urlopen(req) as r:
+                      return r.status
+              except urllib.error.HTTPError as e:
+                  body = e.read().decode("utf-8", "replace")[:500]
+                  print(f"::error::Discord投稿失敗 HTTP {e.code}: {body}")
+                  if e.code == 403:
+                      print("::error::403の主因候補: User-Agentブロック(本版で対策済み) / Webhookのチャンネル権限不足・削除済み / Cloudflare側ブロック。Webhookを作り直してSecretを差し替え、それでも403なら本文のエラーコードを確認してください。")
+                  sys.exit(1)
+
           def post_json(content):
               data = json.dumps({"content": content, "username": "genba-map-photo docs"}).encode("utf-8")
-              req = urllib.request.Request(webhook, data=data, headers={"Content-Type": "application/json"})
-              with urllib.request.urlopen(req) as r:
-                  return r.status
+              req = urllib.request.Request(webhook, data=data, headers={"Content-Type": "application/json", **UA})
+              return _open(req)
 
           def post_with_file(path, content_text):
               boundary = "----discord" + uuid.uuid4().hex
@@ -77,9 +94,8 @@ jobs:
               body += file_bytes + b"\r\n"
               body += f"--{boundary}--\r\n".encode()
               req = urllib.request.Request(webhook, data=body,
-                                           headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
-              with urllib.request.urlopen(req) as r:
-                  return r.status
+                                           headers={"Content-Type": f"multipart/form-data; boundary={boundary}", **UA})
+              return _open(req)
 
           def chunks(text, limit=1900):
               out, cur = [], ""
