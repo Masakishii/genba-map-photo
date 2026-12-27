@@ -1,0 +1,117 @@
+name: Discord docs
+
+# docs/ 配下の Markdown（コードではない文書）を Discord へ投稿する。
+# Webhook URL はリポジトリの Secrets「DISCORD_WEBHOOK_URL」から読む（コードに書かない）。
+on:
+  push:
+    branches: [main]
+    paths:
+      - "docs/**"
+  workflow_dispatch:
+    inputs:
+      file:
+        description: "投稿するMarkdownのパス（空欄なら docs 配下の全Markdown）"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  post-to-discord:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Post docs to Discord
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          EVENT_NAME: ${{ github.event_name }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+          INPUT_FILE: ${{ inputs.file }}
+        run: |
+          python3 - <<'PY'
+          import glob, json, os, subprocess, sys, urllib.request, uuid
+
+          webhook = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
+          if not webhook:
+              print("::error::Secret DISCORD_WEBHOOK_URL が未設定です。Settings > Secrets and variables > Actions で登録してください。")
+              sys.exit(1)
+
+          def target_files():
+              if os.environ.get("EVENT_NAME") == "workflow_dispatch":
+                  f = os.environ.get("INPUT_FILE", "").strip()
+                  if f:
+                      return [f] if os.path.isfile(f) else []
+                  return sorted(glob.glob("docs/**/*.md", recursive=True))
+              before, after = os.environ.get("PUSH_BEFORE", ""), os.environ.get("PUSH_AFTER", "HEAD")
+              files = []
+              if before and set(before) != {"0"}:
+                  out = subprocess.run(["git", "diff", "--name-only", before, after, "--", "docs/"],
+                                       capture_output=True, text=True).stdout
+                  files = [l.strip() for l in out.splitlines() if l.strip()]
+              if not files:
+                  out = subprocess.run(["git", "diff", "--name-only", "HEAD~1", "HEAD", "--", "docs/"],
+                                       capture_output=True, text=True).stdout
+                  files = [l.strip() for l in out.splitlines() if l.strip()]
+              return [f for f in files if f.endswith(".md") and os.path.isfile(f)]
+
+          def post_json(content):
+              data = json.dumps({"content": content, "username": "genba-map-photo docs"}).encode("utf-8")
+              req = urllib.request.Request(webhook, data=data, headers={"Content-Type": "application/json"})
+              with urllib.request.urlopen(req) as r:
+                  return r.status
+
+          def post_with_file(path, content_text):
+              boundary = "----discord" + uuid.uuid4().hex
+              payload = json.dumps({"content": content_text, "username": "genba-map-photo docs"}).encode("utf-8")
+              file_bytes = open(path, "rb").read()
+              body = b""
+              body += f"--{boundary}\r\n".encode()
+              body += b'Content-Disposition: form-data; name="payload_json"\r\nContent-Type: application/json\r\n\r\n' + payload + b"\r\n"
+              body += f"--{boundary}\r\n".encode()
+              body += f'Content-Disposition: form-data; name="file"; filename="{os.path.basename(path)}"\r\nContent-Type: text/markdown\r\n\r\n'.encode()
+              body += file_bytes + b"\r\n"
+              body += f"--{boundary}--\r\n".encode()
+              req = urllib.request.Request(webhook, data=body,
+                                           headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+              with urllib.request.urlopen(req) as r:
+                  return r.status
+
+          def chunks(text, limit=1900):
+              out, cur = [], ""
+              for line in text.splitlines(keepends=True):
+                  if len(cur) + len(line) > limit:
+                      if cur:
+                          out.append(cur)
+                      while len(line) > limit:
+                          out.append(line[:limit]); line = line[limit:]
+                      cur = line
+                  else:
+                      cur += line
+              if cur:
+                  out.append(cur)
+              return out or [""]
+
+          files = target_files()
+          if not files:
+              print("投稿対象のMarkdownがありません。")
+              sys.exit(0)
+          for path in files:
+              text = open(path, encoding="utf-8").read()
+              header = f"📄 **{path}**"
+              if len(text) > 6000:
+                  # 長い文書は分割投稿せず、冒頭だけ＋ファイル添付で送る
+                  post_with_file(path, header + "\n（長い文書のためファイルを添付します）\n\n" + text[:500] + "…")
+                  print(f"attached: {path}")
+              else:
+                  parts = chunks(text)
+                  for i, part in enumerate(parts, 1):
+                      suffix = f" ({i}/{len(parts)})" if len(parts) > 1 else ""
+                      post_json(f"{header}{suffix}\n{part}")
+                  print(f"posted: {path} ({len(parts)} message(s))")
+          print(f"done: {len(files)} file(s)")
+          PY
